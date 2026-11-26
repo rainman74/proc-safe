@@ -10,6 +10,13 @@
 
 - Report unsupported Linux child-observation wait masks with `unsupported-platform` instead of a generic error, document the Linux 4.7 requirement, and expose `childObservationSupported()` for capability checks. Thanks @rainman74.
 
+- **Linux:** `inspectChildWaitState` now falls back to direct-child observation when
+  the kernel rejects `__WALL` in `waitid` options (Linux < 4.7) instead of failing
+  with `EINVAL`. Clone children whose exit signal is 0 stay invisible in that mode, so
+  the observation raises `incomplete` instead of reporting an absent or running
+  aggregate; `reapChild` is unaffected because `waitpid` accepts `__WALL` on those
+  kernels.
+
 ## 0.6.0 - 2026-11-13
 
 **Highlights:** Add Linux filesystem-restricted launch and restore native compatibility on older Linux hosts, Windows without the VC redistributable, and macOS Terminal.
