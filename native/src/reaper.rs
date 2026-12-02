@@ -303,7 +303,11 @@ fn collect_exit(pid: Option<i32>) -> Result<Collected> {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ECHILD) {
             if fallback {
-                return Err(match parent_state(pid) {
+                let state = match pid {
+                    Some(pid) => parent_state(pid),
+                    None => ParentState::Unknown,
+                };
+                return Err(match state {
                     ParentState::NotChild => failure("operation-failed", "not-a-child"),
                     ParentState::Child | ParentState::Unknown => failure(
                         "incomplete",
