@@ -29,35 +29,112 @@ fn validate_pid(pid: i32) -> Result<()> {
     Ok(())
 }
 
-const REAPER_KERNEL_REQUIREMENT: &str =
-    "child observation requires Linux 4.7 or newer (waitid __WALL)";
+// Linux < 4.7 rejects __WALL in waitid options with EINVAL, so observe() retries
+// without it. Clone children whose exit signal is 0 are then invisible to
+// waitid: ECHILD is only a proven absence when procfs confirms that no child
+// is left; a procfs lookup that cannot answer is an incomplete observation.
+enum ParentState {
+    Child,
+    NotChild,
+    Unknown,
+}
 
-fn wait_failure(error: std::io::Error) -> napi::Error {
-    if error.raw_os_error() == Some(libc::EINVAL) {
-        failure("unsupported-platform", REAPER_KERNEL_REQUIREMENT)
-    } else {
-        io(error)
+fn parse_parent_pid(stat: &[u8]) -> Option<i32> {
+    // Field 4 is the parent PID; comm (field 2) may contain spaces, parens and
+    // non-UTF-8 bytes, so the record is parsed as bytes.
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let rest = &stat[close + 1..];
+    let mut fields = rest
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let _state = fields.next()?;
+    std::str::from_utf8(fields.next()?).ok()?.parse::<i32>().ok()
+}
+
+fn procfs_available() -> bool {
+    // Read per observation: /proc can be unmounted or remounted after startup.
+    std::fs::metadata("/proc/self/stat").is_ok()
+}
+
+// With hidepid=1/2 a child that clears PR_SET_DUMPABLE disappears from procfs
+// entirely, so ENOENT no longer proves absence. Unknown mounts are treated as
+// restricted to stay conservative.
+fn procfs_hides_children() -> bool {
+    // hidepid can change via remount while this process lives, so the mount
+    // options are read for every observation instead of being cached.
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return true;
+    };
+    mounts.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let _source = fields.next();
+        let target = fields.next();
+        let _fstype = fields.next();
+        let options = fields.next();
+        target == Some("/proc")
+            && options.is_some_and(|options| {
+                options
+                    .split(',')
+                    .any(|option| option == "hidepid=1" || option == "hidepid=2")
+            })
+    })
+}
+
+fn parent_state(pid: i32) -> ParentState {
+    match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => match parse_parent_pid(&stat) {
+            Some(ppid) if ppid == unsafe { libc::getpid() } => ParentState::Child,
+            Some(_) => ParentState::NotChild,
+            None => ParentState::Unknown,
+        },
+        // ENOENT only proves that the process is gone when procfs itself is
+        // mounted and readable. In a chroot or mount namespace without /proc it
+        // proves nothing, so the observation stays inconclusive.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if procfs_available() && !procfs_hides_children() {
+                ParentState::NotChild
+            } else {
+                ParentState::Unknown
+            }
+        }
+        Err(_) => ParentState::Unknown,
     }
 }
 
-#[napi]
-pub fn child_observation_supported() -> Result<bool> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        libc::waitid(
-            libc::P_ALL,
-            0,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG | libc::__WALL,
-        )
+fn live_children_state() -> ParentState {
+    let self_pid = unsafe { libc::getpid() };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return ParentState::Unknown;
     };
-    if result == 0 {
-        return Ok(true);
+    let mut unknown = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                unknown = true;
+                continue;
+            }
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        match parent_state(pid) {
+            ParentState::Child => return ParentState::Child,
+            ParentState::Unknown => unknown = true,
+            ParentState::NotChild => {}
+        }
     }
-    match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ECHILD) => Ok(true),
-        Some(libc::EINVAL) => Ok(false),
-        _ => Err(io(std::io::Error::last_os_error())),
+    if unknown || procfs_hides_children() {
+        ParentState::Unknown
+    } else {
+        ParentState::NotChild
     }
 }
 
@@ -66,28 +143,57 @@ fn observe(pid: Option<i32>) -> Result<Observation> {
         validate_pid(pid)?;
     }
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        libc::waitid(
-            if pid.is_some() {
-                libc::P_PID
-            } else {
-                libc::P_ALL
-            },
-            pid.unwrap_or(0) as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG | libc::__WALL,
-        )
+    let which = if pid.is_some() {
+        libc::P_PID
+    } else {
+        libc::P_ALL
     };
+    let id = pid.unwrap_or(0) as libc::id_t;
+    let mut options = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG | libc::__WALL;
+    let mut result = unsafe { libc::waitid(which, id, &mut info, options) };
+    let mut fallback = false;
+    if result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        // Linux < 4.7 rejects __WALL in waitid options with EINVAL (the flag is
+        // only accepted for clone children from 4.7 on). Retry without it so the
+        // strict cleanup path stays usable on those kernels; clone children with
+        // exit signal 0 are then invisible to waitid.
+        fallback = true;
+        options &= !libc::__WALL;
+        result = unsafe { libc::waitid(which, id, &mut info, options) };
+    }
     if result != 0 {
         let error = std::io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ECHILD) {
-            Ok(Observation::None)
-        } else {
-            Err(wait_failure(error))
-        };
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            if fallback {
+                // Without __WALL a clone child (exit signal 0) is invisible, so
+                // ECHILD is only a proven absence when procfs confirms that no
+                // child is left; a lookup that cannot answer is incomplete.
+                let state = match pid {
+                    Some(pid) => parent_state(pid),
+                    None => live_children_state(),
+                };
+                if !matches!(state, ParentState::NotChild) {
+                    return Err(failure(
+                        "incomplete",
+                        "cannot observe clone children without __WALL on this kernel",
+                    ));
+                }
+            }
+            return Ok(Observation::None);
+        }
+        return Err(io(error));
     }
     let observed = unsafe { info.si_pid() };
     if observed == 0 {
+        // Without __WALL an exited clone child (exit signal 0) is invisible to
+        // an aggregate wait, so a successful "no exit status" aggregate result
+        // cannot prove completeness while ordinary children keep running.
+        if fallback && pid.is_none() {
+            return Err(failure(
+                "incomplete",
+                "cannot observe clone children without __WALL on this kernel",
+            ));
+        }
         return Ok(Observation::Running);
     }
     if observed < 0 || pid.is_some_and(|pid| pid != observed) {
@@ -182,21 +288,38 @@ fn collect_exit(pid: Option<i32>) -> Result<Collected> {
         validate_pid(pid)?;
     }
     let mut status = 0_i32;
-    let result =
-        unsafe { libc::waitpid(pid.unwrap_or(-1), &mut status, libc::WNOHANG | libc::__WALL) };
+    let mut result = unsafe {
+        libc::waitpid(pid.unwrap_or(-1), &mut status, libc::WNOHANG | libc::__WALL)
+    };
+    let mut fallback = false;
+    if result < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        fallback = true;
+        result = unsafe { libc::waitpid(pid.unwrap_or(-1), &mut status, libc::WNOHANG) };
+    }
     if result == 0 {
         return Ok(Collected::Running);
     }
     if result < 0 {
         let error = std::io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ECHILD) => Ok(Collected::None),
-            Some(libc::EINVAL) => Err(failure(
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            if fallback {
+                return Err(match parent_state(pid) {
+                    ParentState::NotChild => failure("operation-failed", "not-a-child"),
+                    ParentState::Child | ParentState::Unknown => failure(
+                        "incomplete",
+                        "cannot reap clone children without __WALL on this kernel",
+                    ),
+                });
+            }
+            return Ok(Collected::None);
+        }
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            return Err(failure(
                 "unsupported-platform",
                 "full-class child reaping requires waitpid __WALL",
-            )),
-            _ => Err(io(error)),
-        };
+            ));
+        }
+        return Err(io(error));
     }
     if pid.is_some_and(|pid| pid != result) {
         return Err(failure("layout-mismatch", "unexpected reaped PID"));
@@ -242,4 +365,26 @@ pub fn reap_child(pid: i32) -> Result<Option<ChildExit>> {
         signal,
         signal_number,
     }))
+}
+
+#[napi]
+pub fn child_observation_supported() -> Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG | libc::__WALL,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ECHILD) => Ok(true),
+        // Linux < 4.7 rejects __WALL; observe()/reapChild() fall back internally.
+        Some(libc::EINVAL) => Ok(true),
+        _ => Err(io(std::io::Error::last_os_error())),
+    }
 }
